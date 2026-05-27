@@ -1,0 +1,64 @@
+{
+  "$comment": "agy-kit hooks configuration. Place this in .claude/settings.json (project) or merge into existing.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./.claude/hooks/route.sh",
+            "$comment": "Classifies prompt and injects routing hint. Non-blocking — main session decides whether to follow."
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./.claude/hooks/protect-secrets.sh",
+            "$comment": "Block writes to .env, *.key, *.pem, secrets/**"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./.claude/hooks/post-edit-lint.sh",
+            "$comment": "Run linter on edited file; failures get bounced back"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "engineer",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./.claude/hooks/auto-review.sh",
+            "$comment": "When engineer completes, auto-spawn reviewer on that worktree"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./.claude/hooks/check-background.sh",
+            "$comment": "Block session exit if any background engineer is still running"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,703 @@
+#!/usr/bin/env bash
+# agy-migrate — translate an Antigravity project structure into Claude Code / agy-kit format
+#
+# Detects common Antigravity artifacts (.agent/, GEMINI.md, .specify/, memory/, etc.) in the
+# current directory and produces Claude Code equivalents (.claude/, CLAUDE.md).
+#
+# Default mode: DRY-RUN. Writes nothing. Prints a migration plan.
+# Use --apply to actually write files.
+# Use --stage to write everything as .agy-migrated suffix files for review.
+#
+# Usage (typically invoked via `agy migrate`):
+#   agy migrate                  # dry-run, shows plan
+#   agy migrate --stage          # write as .agy-migrated suffix files
+#   agy migrate --apply          # write to final destinations (with conflict warnings)
+#   agy migrate --apply --force  # overwrite conflicts without prompting
+
+set -euo pipefail
+
+MODE="dry-run"
+FORCE=0
+VERBOSE=0
+REPORT_PATH="MIGRATION_REPORT.md"
+
+# ─── Args ──────────────────────────────────────────────────────────
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply)   MODE="apply"; shift ;;
+    --stage)   MODE="stage"; shift ;;
+    --force)   FORCE=1; shift ;;
+    --verbose) VERBOSE=1; shift ;;
+    --help|-h)
+      cat <<EOF
+Usage: agy migrate [--dry-run | --stage | --apply] [--force] [--verbose]
+
+Translates an Antigravity project's .agent/, GEMINI.md, skills, workflows, and
+memory into Claude Code / agy-kit format (CLAUDE.md, .claude/agents/,
+.claude/commands/, .claude/skills/, .claude/agent-memory/).
+
+MODES
+  (default)    Dry-run. Print plan, write nothing.
+  --stage      Write to <file>.agy-migrated for manual review and merge.
+  --apply      Write to final destinations. Warns on conflicts.
+  --force      With --apply, overwrite without prompting.
+
+WHAT GETS MIGRATED
+  Source                              → Destination
+  ─────────────────────────────────────────────────────────────────
+  GEMINI.md / AGENTS.md               → CLAUDE.md (merged)
+  .agent/rules/*.md                   → CLAUDE.md (appended sections)
+  .agent/agents.md                    → .claude/agents/*.md (split per persona)
+  .agent/agents/*.md                  → .claude/agents/*.md (frontmatter rewritten)
+  .agent/skills/<name>/SKILL.md       → .claude/skills/<name>/SKILL.md
+  .agent/skills/<name>.md             → .claude/skills/<name>/SKILL.md
+  .agent/workflows/*.md               → .claude/commands/*.md
+  .agent/memory/*.md, MEMORY.md       → .claude/agent-memory/imported/
+  .agent/.shared/*                    → .claude/agent-memory/imported/shared/
+  specs/, .specify/                   → preserved as-is (already compatible)
+
+TRANSLATIONS APPLIED
+  - Tool names normalized (read_file → Read, write_file → Write, bash → Bash, etc.)
+  - Frontmatter fields mapped (when_to_use → description)
+  - Antigravity-specific tools (browse, screenshot, vision) flagged for review
+  - Gemini model references mapped to suggested Claude Code equivalents
+
+OUTPUT
+  MIGRATION_REPORT.md is always written, summarizing actions and flagged items.
+EOF
+      exit 0
+      ;;
+    *) echo "agy-migrate: unknown option: $1"; exit 1 ;;
+  esac
+done
+
+# ─── Color helpers ─────────────────────────────────────────────────
+if [ -t 1 ]; then
+  C_BLUE='\033[0;34m'
+  C_GREEN='\033[0;32m'
+  C_YELLOW='\033[0;33m'
+  C_RED='\033[0;31m'
+  C_DIM='\033[2m'
+  C_RESET='\033[0m'
+else
+  C_BLUE=''; C_GREEN=''; C_YELLOW=''; C_RED=''; C_DIM=''; C_RESET=''
+fi
+
+say()  { printf '%bmigrate:%b %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%bmigrate:%b %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%bmigrate:%b %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%bmigrate:%b %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+dim()  { [ "$VERBOSE" -eq 1 ] && printf '%b  %s%b\n' "$C_DIM" "$*" "$C_RESET" || true; }
+
+# Track actions and flagged items for the report
+ACTIONS=()
+FLAGGED=()
+SKIPPED=()
+COUNTERS_AGENTS=0
+COUNTERS_SKILLS=0
+COUNTERS_WORKFLOWS=0
+COUNTERS_MEMORY=0
+COUNTERS_RULES=0
+
+record_action() { ACTIONS+=("$1"); }
+record_flag()   { FLAGGED+=("$1"); }
+record_skip()   { SKIPPED+=("$1"); }
+
+# ─── Detection ─────────────────────────────────────────────────────
+
+detect_antigravity() {
+  local found=0
+  [ -d ".agent" ]              && found=1
+  [ -f "GEMINI.md" ]           && found=1
+  [ -f "AGENTS.md" ]           && found=1
+  [ -f "MEMORY.md" ]           && found=1
+  [ -d "memory" ]              && found=1
+  echo "$found"
+}
+
+# ─── Translation helpers ───────────────────────────────────────────
+
+# Normalize Antigravity tool names to Claude Code conventions in a string
+# (file content piped through this filter)
+normalize_tools() {
+  sed -e 's/\bread_file\b/Read/g' \
+      -e 's/\bwrite_file\b/Write/g' \
+      -e 's/\bedit_file\b/Edit/g' \
+      -e 's/\brun_command\b/Bash/g' \
+      -e 's/\brun_bash\b/Bash/g' \
+      -e 's/\bsearch_grep\b/Grep/g' \
+      -e 's/\blist_files\b/Glob/g' \
+      -e 's/\bfile_search\b/Glob/g' \
+      -e 's/\bgrep_search\b/Grep/g'
+}
+
+# Detect Antigravity-only tools and emit warnings about them
+flag_unsupported_tools() {
+  local file="$1"
+  local found=""
+  for tool in "browse" "screenshot" "vision" "browser_use" "web_browse" "view_image" "render_image"; do
+    if grep -qE "\b${tool}\b" "$file" 2>/dev/null; then
+      found="$found $tool"
+    fi
+  done
+  if [ -n "$found" ]; then
+    record_flag "$(basename "$file"): references Antigravity-specific tools:$found — Claude Code doesn't have direct equivalents; review manually"
+  fi
+}
+
+# Map Gemini model references to suggested Claude Code equivalents
+map_models() {
+  sed -e 's/gemini-3-pro/claude-opus-4-7/g' \
+      -e 's/gemini-3-flash/claude-sonnet-4-5/g' \
+      -e 's/gemini-2.5-pro/claude-opus-4-7/g' \
+      -e 's/gemini-2.5-flash/claude-sonnet-4-5/g' \
+      -e 's/gemini-2-flash/claude-sonnet-4-5/g' \
+      -e 's/gemini-pro/claude-opus-4-7/g' \
+      -e 's/gemini-flash/claude-sonnet-4-5/g'
+}
+
+# Rewrite Antigravity frontmatter fields → Claude Code field names
+# Takes file content on stdin, emits rewritten content on stdout
+rewrite_frontmatter() {
+  awk '
+  BEGIN { in_fm=0; fm_seen=0 }
+  /^---[[:space:]]*$/ {
+    if (!fm_seen) { in_fm=1; fm_seen=1; print; next }
+    else if (in_fm) { in_fm=0; print; next }
+  }
+  in_fm {
+    # Field name mappings
+    sub(/^when_to_use:/, "description:")
+    sub(/^trigger:/, "description:")
+    sub(/^triggers:/, "description:")
+    sub(/^uses_tools:/, "tools:")
+    sub(/^allowed_tools:/, "tools:")
+    sub(/^persona:/, "name:")
+    sub(/^role:/, "name:")
+    sub(/^agent_name:/, "name:")
+    sub(/^gemini_model:/, "model:")
+    sub(/^llm:/, "model:")
+    # Strip Antigravity-only fields
+    if (/^(scope|visibility|tier|gemini_config|antigravity_):/) { next }
+    print
+    next
+  }
+  { print }
+  '
+}
+
+# Compute the actual destination path under various MODE flags
+dest_path() {
+  local logical="$1"  # the "true" destination
+  case "$MODE" in
+    stage)    echo "${logical}.agy-migrated" ;;
+    *)        echo "$logical" ;;
+  esac
+}
+
+# Check for conflict at destination
+would_conflict() {
+  local path="$1"
+  if [ "$MODE" = "stage" ]; then
+    return 1  # staged files don't conflict (they have .agy-migrated suffix)
+  fi
+  [ -e "$path" ]
+}
+
+write_file_safe() {
+  local content="$1"
+  local logical_dest="$2"
+  local actual_dest
+  actual_dest=$(dest_path "$logical_dest")
+
+  if [ "$MODE" = "dry-run" ]; then
+    record_action "WOULD WRITE: $actual_dest ($(echo "$content" | wc -l) lines)"
+    return 0
+  fi
+
+  # Check conflict
+  if would_conflict "$actual_dest"; then
+    if [ "$FORCE" -eq 1 ]; then
+      record_action "OVERWRITE: $actual_dest (--force)"
+    else
+      record_flag "CONFLICT: $actual_dest already exists. Use --force to overwrite, or run with --stage to save as .agy-migrated."
+      record_skip "$actual_dest (conflict)"
+      return 0
+    fi
+  fi
+
+  mkdir -p "$(dirname "$actual_dest")"
+  printf '%s' "$content" > "$actual_dest"
+  record_action "WROTE: $actual_dest"
+}
+
+# ─── Migration steps ───────────────────────────────────────────────
+
+# 1) Constitution / rules → CLAUDE.md
+migrate_constitution() {
+  say "scanning for constitution / rules sources..."
+
+  local sources=()
+  [ -f "GEMINI.md" ]   && sources+=("GEMINI.md")
+  [ -f "AGENTS.md" ]   && sources+=("AGENTS.md")
+  [ -f ".agent/AGENTS.md" ]  && sources+=(".agent/AGENTS.md")
+  [ -f ".agent/CONSTITUTION.md" ]  && sources+=(".agent/CONSTITUTION.md")
+  if [ -d ".agent/rules" ]; then
+    while IFS= read -r f; do
+      sources+=("$f")
+    done < <(find .agent/rules -maxdepth 1 -name '*.md' -type f 2>/dev/null)
+  fi
+
+  if [ "${#sources[@]}" -eq 0 ]; then
+    dim "no constitution sources found"
+    return
+  fi
+
+  dim "constitution sources: ${sources[*]}"
+  COUNTERS_RULES=${#sources[@]}
+
+  # Build new CLAUDE.md
+  local out=""
+  out+="# Project Constitution (migrated from Antigravity)\n\n"
+  out+="<!-- Migrated by agy migrate on $(date -I) -->\n"
+  out+="<!-- Original sources: ${sources[*]} -->\n\n"
+  out+="## Migration note\n\n"
+  out+="This CLAUDE.md was generated from your Antigravity configuration. Review each section, "
+  out+="trim what's specific to Gemini/Antigravity (e.g., references to browser tools, vision, "
+  out+="Manager View), and adapt to Claude Code conventions where needed.\n\n"
+  out+="---\n\n"
+
+  for f in "${sources[@]}"; do
+    out+="## From: $f\n\n"
+    out+="$(cat "$f" | normalize_tools | map_models)\n\n"
+    out+="---\n\n"
+    flag_unsupported_tools "$f"
+  done
+
+  # Append the standard agy-kit constitution sections (cost control, routing, etc.)
+  out+="## Standard agy-kit additions\n\n"
+  out+="The following sections are appended by agy-kit. Edit as needed.\n\n"
+  out+="### Subagent Routing Rules\n\n"
+  out+="**Parallel dispatch** (ALL conditions must be met):\n"
+  out+="- 3+ unrelated tasks or independent domains\n"
+  out+="- No shared state between tasks\n"
+  out+="- Clear file boundaries with no overlap\n\n"
+  out+="**Sequential dispatch** (ANY condition triggers):\n"
+  out+="- Tasks have dependencies (B needs output from A)\n"
+  out+="- Shared files or state (merge conflict risk)\n\n"
+  out+="### Model Routing\n\n"
+  out+="| Role | Model |\n|---|---|\n"
+  out+="| pm (specs) | sonnet |\n| architect (plans) | opus |\n"
+  out+="| engineer (code) | sonnet |\n| reviewer | sonnet |\n"
+  out+="| qa (tests) | sonnet |\n| devops (mechanical) | haiku |\n\n"
+  out+="### Tech Stack & Conventions\n\n"
+  out+="<!-- Fill in per-project. -->\n\n"
+  out+="- **Language(s):** [TBD]\n"
+  out+="- **Test framework:** [TBD]\n"
+  out+="- **Lint/format:** [TBD]\n"
+
+  write_file_safe "$(printf '%b' "$out")" "CLAUDE.md"
+}
+
+# 2) Personas → subagents
+migrate_personas() {
+  say "scanning for personas / agents..."
+
+  # Case A: single agents.md with all personas
+  if [ -f ".agent/agents.md" ]; then
+    dim "found .agent/agents.md — splitting into subagents"
+    split_agents_md ".agent/agents.md"
+  fi
+
+  # Case B: per-file persona directory
+  if [ -d ".agent/agents" ]; then
+    while IFS= read -r f; do
+      migrate_single_persona "$f"
+    done < <(find .agent/agents -maxdepth 1 -name '*.md' -type f 2>/dev/null)
+  fi
+
+  # Case C: alternative location
+  if [ -d "agents" ] && [ ! -d ".claude/agents" ]; then
+    dim "found agents/ directory at root"
+    while IFS= read -r f; do
+      migrate_single_persona "$f"
+    done < <(find agents -maxdepth 1 -name '*.md' -type f 2>/dev/null)
+  fi
+}
+
+split_agents_md() {
+  local file="$1"
+  # Antigravity agents.md typically has H2 headers per persona
+  # Split on ^## headers, each section becomes a subagent
+
+  local current_name=""
+  local current_body=""
+  local in_persona=0
+
+  while IFS= read -r line; do
+    if [[ "$line" =~ ^##[[:space:]]+(.+)$ ]]; then
+      # Flush previous persona
+      if [ -n "$current_name" ]; then
+        emit_persona "$current_name" "$current_body"
+        COUNTERS_AGENTS=$((COUNTERS_AGENTS + 1))
+      fi
+      current_name="${BASH_REMATCH[1]}"
+      # Sanitize name to a slug
+      current_name=$(echo "$current_name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | sed 's/--*/-/g' | sed 's/^-//;s/-$//')
+      current_body=""
+      in_persona=1
+    elif [ "$in_persona" -eq 1 ]; then
+      current_body+="$line"$'\n'
+    fi
+  done < "$file"
+
+  # Flush final
+  if [ -n "$current_name" ]; then
+    emit_persona "$current_name" "$current_body"
+    COUNTERS_AGENTS=$((COUNTERS_AGENTS + 1))
+  fi
+}
+
+emit_persona() {
+  local name="$1"
+  local body="$2"
+
+  # Extract a description from the first paragraph
+  local description
+  description=$(echo "$body" | head -5 | grep -vE '^\s*$' | head -2 | tr '\n' ' ' | sed 's/"/\\"/g' | cut -c1-200)
+  [ -z "$description" ] && description="Migrated persona from Antigravity"
+
+  # Build subagent file
+  local out=""
+  out+="---\n"
+  out+="name: $name\n"
+  out+="description: \"$description (migrated from Antigravity — review and refine)\"\n"
+  out+="tools: Read, Write, Edit, Bash, Grep, Glob\n"
+  out+="model: sonnet\n"
+  out+="memory: project\n"
+  out+="---\n\n"
+  out+="# $name (migrated)\n\n"
+  out+="> This subagent was migrated from an Antigravity persona. Review the body below, normalize tool references, and adjust the frontmatter (model, tools, isolation) to match Claude Code conventions.\n\n"
+  out+="$(printf '%s' "$body" | normalize_tools | map_models)"
+
+  write_file_safe "$(printf '%b' "$out")" ".claude/agents/${name}.md"
+}
+
+migrate_single_persona() {
+  local f="$1"
+  local name
+  name=$(basename "$f" .md | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g')
+
+  flag_unsupported_tools "$f"
+
+  local body
+  body=$(cat "$f" | rewrite_frontmatter | normalize_tools | map_models)
+
+  # If file doesn't already have frontmatter, add one
+  if ! head -1 "$f" | grep -q '^---'; then
+    body="---
+name: $name
+description: \"Migrated persona from Antigravity (review)\"
+tools: Read, Write, Edit, Bash, Grep, Glob
+model: sonnet
+memory: project
+---
+
+$body"
+  fi
+
+  write_file_safe "$body" ".claude/agents/${name}.md"
+  COUNTERS_AGENTS=$((COUNTERS_AGENTS + 1))
+}
+
+# 3) Skills
+migrate_skills() {
+  say "scanning for skills..."
+
+  # Case A: .agent/skills/<name>/SKILL.md
+  if [ -d ".agent/skills" ]; then
+    while IFS= read -r f; do
+      [ -f "$f" ] || continue
+      local skill_dir
+      skill_dir=$(dirname "$f")
+      local skill_name
+      skill_name=$(basename "$skill_dir")
+
+      flag_unsupported_tools "$f"
+
+      local body
+      body=$(cat "$f" | rewrite_frontmatter | normalize_tools | map_models)
+
+      write_file_safe "$body" ".claude/skills/${skill_name}/SKILL.md"
+      COUNTERS_SKILLS=$((COUNTERS_SKILLS + 1))
+
+      # Copy any helper scripts in the skill dir
+      while IFS= read -r helper; do
+        [ -f "$helper" ] && [ "$(basename "$helper")" != "SKILL.md" ] || continue
+        local helper_name
+        helper_name=$(basename "$helper")
+        cp_safe "$helper" ".claude/skills/${skill_name}/${helper_name}"
+      done < <(find "$skill_dir" -maxdepth 1 -type f 2>/dev/null)
+    done < <(find .agent/skills -maxdepth 2 -name 'SKILL.md' -type f 2>/dev/null)
+
+    # Case B: .agent/skills/<name>.md (flat)
+    while IFS= read -r f; do
+      [ -f "$f" ] || continue
+      local skill_name
+      skill_name=$(basename "$f" .md)
+
+      flag_unsupported_tools "$f"
+
+      local body
+      body=$(cat "$f" | rewrite_frontmatter | normalize_tools | map_models)
+
+      write_file_safe "$body" ".claude/skills/${skill_name}/SKILL.md"
+      COUNTERS_SKILLS=$((COUNTERS_SKILLS + 1))
+    done < <(find .agent/skills -maxdepth 1 -name '*.md' -type f 2>/dev/null)
+  fi
+}
+
+cp_safe() {
+  local src="$1"
+  local logical_dest="$2"
+  local actual_dest
+  actual_dest=$(dest_path "$logical_dest")
+
+  if [ "$MODE" = "dry-run" ]; then
+    record_action "WOULD COPY: $src → $actual_dest"
+    return 0
+  fi
+
+  if would_conflict "$actual_dest" && [ "$FORCE" -eq 0 ]; then
+    record_flag "CONFLICT: $actual_dest exists, skipped (use --force)"
+    record_skip "$actual_dest"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$actual_dest")"
+  cp "$src" "$actual_dest"
+  record_action "COPIED: $src → $actual_dest"
+}
+
+# 4) Workflows → slash commands
+migrate_workflows() {
+  say "scanning for workflows..."
+
+  if [ ! -d ".agent/workflows" ]; then
+    dim "no .agent/workflows/ directory"
+    return
+  fi
+
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    local wf_name
+    wf_name=$(basename "$f" .md | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g')
+
+    flag_unsupported_tools "$f"
+
+    local body
+    body=$(cat "$f" | rewrite_frontmatter | normalize_tools | map_models)
+
+    # Ensure frontmatter
+    if ! head -1 "$f" | grep -q '^---'; then
+      body="---
+description: \"Migrated workflow from Antigravity (review)\"
+---
+
+$body"
+    fi
+
+    write_file_safe "$body" ".claude/commands/${wf_name}.md"
+    COUNTERS_WORKFLOWS=$((COUNTERS_WORKFLOWS + 1))
+  done < <(find .agent/workflows -maxdepth 1 -name '*.md' -type f 2>/dev/null)
+}
+
+# 5) Memory
+migrate_memory() {
+  say "scanning for memory / accumulated knowledge..."
+
+  local mem_dest=".claude/agent-memory/imported"
+
+  # Top-level MEMORY.md
+  if [ -f "MEMORY.md" ]; then
+    cp_safe "MEMORY.md" "${mem_dest}/MEMORY.md"
+    COUNTERS_MEMORY=$((COUNTERS_MEMORY + 1))
+  fi
+
+  # memory/ directory
+  if [ -d "memory" ]; then
+    while IFS= read -r f; do
+      local rel
+      rel="${f#memory/}"
+      cp_safe "$f" "${mem_dest}/${rel}"
+      COUNTERS_MEMORY=$((COUNTERS_MEMORY + 1))
+    done < <(find memory -type f 2>/dev/null)
+  fi
+
+  # .agent/memory/
+  if [ -d ".agent/memory" ]; then
+    while IFS= read -r f; do
+      local rel
+      rel="${f#.agent/memory/}"
+      cp_safe "$f" "${mem_dest}/${rel}"
+      COUNTERS_MEMORY=$((COUNTERS_MEMORY + 1))
+    done < <(find .agent/memory -type f 2>/dev/null)
+  fi
+
+  # .agent/.shared/
+  if [ -d ".agent/.shared" ]; then
+    while IFS= read -r f; do
+      local rel
+      rel="${f#.agent/.shared/}"
+      cp_safe "$f" "${mem_dest}/shared/${rel}"
+      COUNTERS_MEMORY=$((COUNTERS_MEMORY + 1))
+    done < <(find .agent/.shared -type f 2>/dev/null)
+  fi
+}
+
+# 6) Specs are usually compatible — just verify and report
+migrate_specs() {
+  say "checking specs/ and .specify/..."
+
+  if [ -d "specs" ]; then
+    local count
+    count=$(find specs -maxdepth 2 -name '*.md' -type f 2>/dev/null | wc -l)
+    if [ "$count" -gt 0 ]; then
+      record_action "PRESERVED: specs/ ($count markdown files — already compatible with agy-kit)"
+    fi
+  fi
+
+  if [ -d ".specify" ]; then
+    record_action "PRESERVED: .specify/ (templates compatible with agy-kit pipeline)"
+  fi
+}
+
+# 7) Write the migration report
+write_report() {
+  local report=""
+  report+="# Antigravity → Claude Code Migration Report\n\n"
+  report+="**Date:** $(date)\n"
+  report+="**Mode:** $MODE\n"
+  report+="**Working directory:** $(pwd)\n\n"
+  report+="---\n\n"
+  report+="## Summary\n\n"
+  report+="| Category | Count |\n|---|---|\n"
+  report+="| Constitution sources merged | $COUNTERS_RULES |\n"
+  report+="| Personas → subagents | $COUNTERS_AGENTS |\n"
+  report+="| Skills migrated | $COUNTERS_SKILLS |\n"
+  report+="| Workflows → slash commands | $COUNTERS_WORKFLOWS |\n"
+  report+="| Memory files imported | $COUNTERS_MEMORY |\n\n"
+  report+="---\n\n"
+  report+="## Actions taken\n\n"
+  if [ "${#ACTIONS[@]}" -eq 0 ]; then
+    report+="*No actions.*\n\n"
+  else
+    for a in "${ACTIONS[@]}"; do
+      report+="- $a\n"
+    done
+    report+="\n"
+  fi
+  report+="---\n\n"
+  report+="## Flagged for review\n\n"
+  if [ "${#FLAGGED[@]}" -eq 0 ]; then
+    report+="*Nothing flagged.*\n\n"
+  else
+    report+="**Review these items carefully — automatic translation may not be sufficient:**\n\n"
+    for fl in "${FLAGGED[@]}"; do
+      report+="- ⚠️  $fl\n"
+    done
+    report+="\n"
+  fi
+  report+="---\n\n"
+  report+="## Skipped\n\n"
+  if [ "${#SKIPPED[@]}" -eq 0 ]; then
+    report+="*Nothing skipped.*\n\n"
+  else
+    for sk in "${SKIPPED[@]}"; do
+      report+="- $sk\n"
+    done
+    report+="\n"
+  fi
+  report+="---\n\n"
+  report+="## Next steps\n\n"
+  case "$MODE" in
+    dry-run)
+      report+="This was a **dry run**. No files were written.\n\n"
+      report+="To proceed:\n"
+      report+="1. Review the actions above\n"
+      report+="2. Run \`agy migrate --stage\` to write outputs as \`.agy-migrated\` files for review, OR\n"
+      report+="3. Run \`agy migrate --apply\` to write outputs to final destinations (with conflict warnings)\n"
+      ;;
+    stage)
+      report+="Files were written with \`.agy-migrated\` suffix. Review them, then:\n\n"
+      report+="\`\`\`bash\n"
+      report+="# Inspect each\n"
+      report+="find . -name '*.agy-migrated' -type f\n\n"
+      report+="# When satisfied with a file, rename it:\n"
+      report+="mv path/to/file.md.agy-migrated path/to/file.md\n"
+      report+="\`\`\`\n\n"
+      ;;
+    apply)
+      report+="Files were written to final destinations.\n\n"
+      report+="Run \`agy doctor\` to verify everything is wired up correctly.\n"
+      report+="Then run \`agy status\` to see your migrated kit state.\n"
+      ;;
+  esac
+  report+="\n## Known translation limits\n\n"
+  report+="- **Browser/vision tools**: Antigravity has \`browse\`, \`screenshot\`, \`vision\` tools that Claude Code lacks. Flagged items reference these — you'll need to either remove them or wire alternative MCP servers (Claude in Chrome, Playwright MCP, etc.).\n"
+  report+="- **Gemini-specific behaviors**: Antigravity's \"Manager View\" maps to Claude Code's Agent View, but the spawn semantics differ. Personas that explicitly invoke Manager actions should be reviewed.\n"
+  report+="- **Model references**: \`gemini-3-pro\` → \`claude-opus-4-7\`, \`gemini-3-flash\` → \`claude-sonnet-4-5\`. Verify these are appropriate per role.\n"
+  report+="- **Frontmatter \`scope\`/\`visibility\`/\`tier\`**: dropped — Claude Code uses simpler subagent visibility rules.\n"
+
+  if [ "$MODE" = "dry-run" ]; then
+    echo ""
+    say "DRY-RUN report (would write to $REPORT_PATH):"
+    echo ""
+    printf '%b' "$report"
+    return
+  fi
+
+  printf '%b' "$report" > "$REPORT_PATH"
+  ok "report written to $REPORT_PATH"
+}
+
+# ─── Main ──────────────────────────────────────────────────────────
+
+main() {
+  echo ""
+  say "agy migrate — Antigravity → Claude Code"
+  say "mode: $MODE"
+  echo ""
+
+  # Sanity check
+  if [ "$(detect_antigravity)" = "0" ]; then
+    err "no Antigravity artifacts detected in $(pwd)"
+    err "  expected one of: .agent/, GEMINI.md, AGENTS.md, MEMORY.md, memory/"
+    exit 1
+  fi
+
+  ok "Antigravity artifacts detected"
+  echo ""
+
+  # Run migration steps
+  migrate_constitution
+  migrate_personas
+  migrate_skills
+  migrate_workflows
+  migrate_memory
+  migrate_specs
+
+  echo ""
+  write_report
+  echo ""
+
+  if [ "$MODE" = "dry-run" ]; then
+    say "no files were written. Re-run with --stage or --apply to migrate."
+  else
+    ok "migration complete (mode: $MODE)"
+    say "review: $REPORT_PATH"
+    [ ${#FLAGGED[@]} -gt 0 ] && warn "${#FLAGGED[@]} item(s) flagged for manual review"
+  fi
+}
+
+main "$@"

@@ -1,0 +1,4 @@
+# agy-kit
+.claude/worktrees/
+.claude/agent-memory/
+.claude/settings.local.json

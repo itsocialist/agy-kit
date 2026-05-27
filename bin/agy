@@ -1,0 +1,667 @@
+#!/usr/bin/env bash
+# agy — the agy-kit command-line wrapper
+#
+# A thin convenience layer over Claude Code that:
+#   - Sets the right env vars (cost-control defaults)
+#   - Provides subcommands for kit operations (install, specify, plan, implement, status, clean, update)
+#   - Auto-detects whether the current directory has agy-kit installed
+#   - Routes to the global kit at ~/.agy-kit/ for re-installs and updates
+#
+# Install location: typically ~/bin/agy or /usr/local/bin/agy
+# Kit location:     typically ~/.agy-kit/
+
+set -euo pipefail
+
+VERSION="0.1.0"
+KIT_HOME="${AGY_KIT_HOME:-$HOME/.agy-kit}"
+SUBAGENT_MODEL_DEFAULT="${AGY_SUBAGENT_MODEL:-claude-sonnet-4-5-20250929}"
+MAX_PARALLEL_DEFAULT="${AGY_MAX_PARALLEL:-3}"
+
+# ─── Color helpers (no-op if not a tty) ────────────────────────────
+if [ -t 1 ]; then
+  C_BLUE='\033[0;34m'
+  C_GREEN='\033[0;32m'
+  C_YELLOW='\033[0;33m'
+  C_RED='\033[0;31m'
+  C_DIM='\033[2m'
+  C_RESET='\033[0m'
+else
+  C_BLUE=''; C_GREEN=''; C_YELLOW=''; C_RED=''; C_DIM=''; C_RESET=''
+fi
+
+say()  { printf '%bagy:%b %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()   { printf '%bagy:%b %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%bagy:%b %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+err()  { printf '%bagy:%b %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+dim()  { printf '%b%s%b\n' "$C_DIM" "$*" "$C_RESET"; }
+
+# ─── Detection ────────────────────────────────────────────────────
+
+is_agy_project() {
+  # Project is "agy-installed" if it has CLAUDE.md AND .claude/skills/implement/SKILL.md
+  [ -f "CLAUDE.md" ] && [ -f ".claude/skills/implement/SKILL.md" ]
+}
+
+is_git_repo() {
+  git rev-parse --git-dir >/dev/null 2>&1
+}
+
+kit_installed_globally() {
+  [ -d "$KIT_HOME" ] && [ -f "$KIT_HOME/install.sh" ]
+}
+
+require_agy_project() {
+  if ! is_agy_project; then
+    err "current directory is not an agy-kit project"
+    err "  → run: agy install"
+    exit 1
+  fi
+}
+
+require_global_kit() {
+  if ! kit_installed_globally; then
+    err "agy-kit not installed globally at $KIT_HOME"
+    err "  → install it: agy bootstrap <path-to-agy-kit.zip>"
+    err "  → or set AGY_KIT_HOME to point at an existing kit directory"
+    exit 1
+  fi
+}
+
+require_claude() {
+  if ! command -v claude >/dev/null 2>&1; then
+    err "'claude' command not found"
+    err "  → install Claude Code: https://claude.com/code"
+    exit 1
+  fi
+}
+
+export_subagent_env() {
+  export CLAUDE_CODE_SUBAGENT_MODEL="$SUBAGENT_MODEL_DEFAULT"
+  # Worktree subagents — enable if not already
+  : "${CLAUDE_CODE_FORK_SUBAGENT:=1}"
+  export CLAUDE_CODE_FORK_SUBAGENT
+}
+
+# ─── Subcommands ──────────────────────────────────────────────────
+
+cmd_help() {
+  cat <<'EOF'
+agy — Antigravity-style spec-driven workflow for Claude Code
+
+USAGE
+  agy <command> [args]
+
+SETUP COMMANDS
+  bootstrap <kit.zip>     One-time: install kit globally to ~/.agy-kit/
+  install                 Deploy kit into the current project
+  migrate                 Translate Antigravity artifacts to Claude Code format
+  update                  Re-deploy kit into current project (preserves customizations)
+  uninstall               Remove agy files from current project
+
+WORKFLOW COMMANDS (run inside an agy project)
+  specify <description>   Start the spec pipeline for a feature
+  clarify [slug]          Run PM against existing spec to surface ambiguity
+  plan [slug]             Generate plan.md from spec (uses opus)
+  tasks [slug]            Generate tasks.md from plan
+  analyze [slug]          Quality gate: validate spec ↔ plan ↔ tasks
+  implement [slug]        Dispatch engineers (the big one)
+  quick <description>     One-engineer fast path, no spec
+
+INSPECTION & MAINTENANCE
+  status                  Show kit status for current project
+  features                List all features in specs/ with phase status
+  agents                  Open Claude Code's Agent View (shortcut)
+  clean                   Remove stale worktrees (interactive)
+  clean --force           Remove ALL worktrees without prompt
+  clean --approved        Remove only approved (merged) worktrees
+  doctor                  Diagnose common setup problems
+
+UTILITIES
+  config                  Show effective configuration
+  version                 Show agy version
+  help                    Show this help
+
+ENVIRONMENT VARIABLES
+  AGY_KIT_HOME            Where the global kit lives (default: ~/.agy-kit)
+  AGY_SUBAGENT_MODEL      Model for subagents (default: claude-sonnet-4-5-20250929)
+  AGY_MAX_PARALLEL        Default --max-parallel for /implement (default: 3)
+
+EXAMPLES
+  # First-time setup
+  agy bootstrap ~/Downloads/agy-kit.zip
+
+  # In a new project
+  cd ~/projects/manifest
+  agy install
+  vim CLAUDE.md  # fill in Tech Stack & Conventions
+  agy specify "Add deep-clean reset button to CEO Cockpit dashboard"
+
+  # Check progress mid-pipeline
+  agy status
+  agy features
+
+  # Watch parallel engineers
+  agy agents
+
+EOF
+}
+
+cmd_version() {
+  echo "agy $VERSION"
+  echo "kit:    $KIT_HOME $(kit_installed_globally && echo '(installed)' || echo '(missing)')"
+  command -v claude >/dev/null 2>&1 && echo "claude: $(claude --version 2>/dev/null | head -1)" || echo "claude: not found"
+}
+
+cmd_bootstrap() {
+  local zip_path="${1:-}"
+
+  if [ -z "$zip_path" ]; then
+    err "usage: agy bootstrap <path-to-agy-kit.zip>"
+    exit 1
+  fi
+  if [ ! -f "$zip_path" ]; then
+    err "file not found: $zip_path"
+    exit 1
+  fi
+
+  if [ -d "$KIT_HOME" ]; then
+    warn "kit already exists at $KIT_HOME"
+    read -p "overwrite? (y/N): " ans
+    if [ "$ans" != "y" ] && [ "$ans" != "Y" ]; then
+      say "aborted"
+      exit 0
+    fi
+    rm -rf "$KIT_HOME"
+  fi
+
+  say "extracting kit to $KIT_HOME ..."
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  unzip -q "$zip_path" -d "$tmpdir"
+
+  # Handle either flat or nested zip
+  if [ -d "$tmpdir/agy-kit" ]; then
+    mv "$tmpdir/agy-kit" "$KIT_HOME"
+  else
+    mv "$tmpdir" "$KIT_HOME"
+  fi
+
+  rm -rf "$tmpdir"
+
+  chmod +x "$KIT_HOME"/install.sh 2>/dev/null || true
+  chmod +x "$KIT_HOME"/.claude/hooks/*.sh 2>/dev/null || true
+
+  ok "kit installed at $KIT_HOME"
+  say "next: cd into a project and run 'agy install'"
+}
+
+cmd_install() {
+  require_global_kit
+
+  if ! is_git_repo; then
+    err "not a git repository. Run 'git init' first."
+    exit 1
+  fi
+
+  if is_agy_project; then
+    warn "project already has agy-kit installed"
+    read -p "re-install (preserves customized files)? (y/N): " ans
+    if [ "$ans" != "y" ] && [ "$ans" != "Y" ]; then
+      say "aborted (try 'agy update' to refresh)"
+      exit 0
+    fi
+  fi
+
+  say "installing kit into $(pwd) ..."
+  "$KIT_HOME/install.sh" "$(pwd)"
+
+  ok "install complete"
+  say "next steps:"
+  echo "  1. Edit CLAUDE.md (Tech Stack & Conventions section)"
+  echo "  2. agy doctor    # verify everything is wired up"
+  echo "  3. agy specify \"your first feature\""
+}
+
+cmd_update() {
+  require_agy_project
+  require_global_kit
+
+  say "updating kit in $(pwd) (preserves your customizations) ..."
+  warn "files you've edited (CLAUDE.md, .claude/settings.json, agents/*) will not be overwritten"
+  warn "new versions saved as <file>.agy-new for manual review"
+
+  "$KIT_HOME/install.sh" "$(pwd)"
+
+  ok "update complete"
+  say "review *.agy-new files and merge changes you want"
+}
+
+cmd_uninstall() {
+  if ! is_agy_project; then
+    warn "no agy-kit installation detected"
+    exit 0
+  fi
+
+  warn "this will remove:"
+  echo "  - .claude/agents/ (pm, architect, engineer, reviewer, qa, devops)"
+  echo "  - .claude/commands/ (specify, clarify, plan, tasks, analyze, implement)"
+  echo "  - .claude/hooks/ (route, protect-secrets, post-edit-lint, auto-review, check-background, cleanup-worktrees)"
+  echo "  - .claude/skills/implement/ and .claude/skills/router/"
+  echo "  - .claude/settings.json (the agy hook wiring)"
+  echo "  - .specify/templates/"
+  echo "  - .claude/worktrees/ (all in-progress engineer work — LOST)"
+  echo ""
+  warn "this will NOT remove:"
+  echo "  - CLAUDE.md (your customized constitution — keep or delete manually)"
+  echo "  - specs/ (your feature artifacts)"
+  echo "  - .claude/agent-memory/ (accumulated subagent learning)"
+  echo ""
+  read -p "proceed? (type 'yes' to confirm): " ans
+  if [ "$ans" != "yes" ]; then
+    say "aborted"
+    exit 0
+  fi
+
+  rm -rf .claude/agents/pm.md .claude/agents/architect.md .claude/agents/engineer.md \
+         .claude/agents/reviewer.md .claude/agents/qa.md .claude/agents/devops.md
+  rm -rf .claude/commands/specify.md .claude/commands/clarify.md .claude/commands/plan.md \
+         .claude/commands/tasks.md .claude/commands/analyze.md .claude/commands/implement.md
+  rm -rf .claude/hooks .claude/skills/implement .claude/skills/router
+  rm -f  .claude/settings.json
+  rm -rf .specify/templates
+  rm -rf .claude/worktrees
+
+  ok "uninstall complete (specs/, CLAUDE.md, agent-memory/ preserved)"
+}
+
+cmd_status() {
+  echo ""
+  if is_agy_project; then
+    ok "agy-kit detected in $(pwd)"
+  else
+    warn "no agy-kit installation in $(pwd)"
+    echo "  → run: agy install"
+    return
+  fi
+
+  echo ""
+  echo "Configuration:"
+  echo "  Constitution:     CLAUDE.md ($(wc -l < CLAUDE.md) lines)"
+  echo "  Subagents:        $(ls -1 .claude/agents/*.md 2>/dev/null | wc -l) defined"
+  echo "  Slash commands:   $(ls -1 .claude/commands/*.md 2>/dev/null | wc -l) registered"
+  echo "  Hooks:            $(ls -1 .claude/hooks/*.sh 2>/dev/null | wc -l) executable"
+  echo "  Skills:           $(ls -1d .claude/skills/*/  2>/dev/null | wc -l) available"
+
+  echo ""
+  echo "Active work:"
+  if [ -d "specs" ]; then
+    local feature_count
+    feature_count=$(find specs -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
+    echo "  Features in specs/: $feature_count"
+  else
+    echo "  No features yet (specs/ does not exist)"
+  fi
+
+  if [ -d ".claude/worktrees" ]; then
+    local wt_count
+    wt_count=$(find .claude/worktrees -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
+    if [ "$wt_count" -gt 0 ]; then
+      warn "  Active worktrees:   $wt_count"
+      for wt in .claude/worktrees/*/; do
+        [ -d "$wt" ] || continue
+        local slug=$(basename "$wt")
+        local status="in-progress"
+        [ -f "${wt}APPROVAL.md" ] && status="${C_GREEN}approved${C_RESET}"
+        [ -f "${wt}REJECTION.md" ] && status="${C_RED}rejected${C_RESET}"
+        [ -f "${wt}RESULTS.md" ] && [ ! -f "${wt}APPROVAL.md" ] && [ ! -f "${wt}REJECTION.md" ] && status="${C_YELLOW}awaiting review${C_RESET}"
+        printf "    - %s: %b\n" "$slug" "$status"
+      done
+    else
+      echo "  Active worktrees:   none"
+    fi
+  fi
+
+  echo ""
+  echo "Environment:"
+  echo "  Subagent model:   $SUBAGENT_MODEL_DEFAULT"
+  echo "  Max parallel:     $MAX_PARALLEL_DEFAULT"
+  echo "  Kit home:         $KIT_HOME"
+  echo ""
+}
+
+cmd_features() {
+  require_agy_project
+
+  if [ ! -d "specs" ] || [ -z "$(ls -A specs 2>/dev/null)" ]; then
+    say "no features yet — run 'agy specify <description>' to start one"
+    return
+  fi
+
+  echo ""
+  echo "Features in this project:"
+  echo ""
+  printf "%-35s %-10s %-10s %-10s %-10s %-10s\n" "FEATURE" "SPEC" "PLAN" "TASKS" "ANALYSIS" "QA"
+  printf "%-35s %-10s %-10s %-10s %-10s %-10s\n" "-----------------------------------" "----" "----" "-----" "--------" "--"
+
+  for dir in specs/*/; do
+    [ -d "$dir" ] || continue
+    local slug=$(basename "$dir")
+    local spec="✗"
+    local plan="✗"
+    local tasks="✗"
+    local analysis="-"
+    local qa="-"
+
+    [ -f "${dir}spec.md" ]      && spec="✓"
+    [ -f "${dir}plan.md" ]      && plan="✓"
+    [ -f "${dir}tasks.md" ]     && tasks="✓"
+    [ -f "${dir}analysis.md" ]  && analysis="✓"
+    [ -f "${dir}QA_REPORT.md" ] && qa="✓"
+
+    # Truncate long slugs
+    local display_slug="${slug:0:34}"
+    printf "%-35s %-10s %-10s %-10s %-10s %-10s\n" "$display_slug" "$spec" "$plan" "$tasks" "$analysis" "$qa"
+  done
+  echo ""
+}
+
+cmd_doctor() {
+  echo ""
+  say "running diagnostics..."
+  echo ""
+
+  local issues=0
+
+  # Claude Code presence and version
+  if ! command -v claude >/dev/null 2>&1; then
+    err "claude command not in PATH"
+    issues=$((issues + 1))
+  else
+    local cc_version
+    cc_version=$(claude --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+    if [ -z "$cc_version" ]; then
+      warn "could not parse Claude Code version"
+    else
+      local major minor patch
+      IFS='.' read -r major minor patch <<< "$cc_version"
+      # Need 2.1.139+
+      if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 1 ]; } || { [ "$major" -eq 2 ] && [ "$minor" -eq 1 ] && [ "$patch" -lt 139 ]; }; then
+        warn "Claude Code v$cc_version detected — Agent View needs v2.1.139+"
+        warn "  → upgrade: claude update"
+        issues=$((issues + 1))
+      else
+        ok "Claude Code v$cc_version (Agent View supported)"
+      fi
+    fi
+  fi
+
+  # git
+  if ! command -v git >/dev/null 2>&1; then
+    err "git not in PATH"
+    issues=$((issues + 1))
+  else
+    ok "git $(git --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+  fi
+
+  # jq (needed by hooks)
+  if ! command -v jq >/dev/null 2>&1; then
+    warn "jq not in PATH — hooks need it"
+    warn "  → install: brew install jq  /  apt install jq"
+    issues=$((issues + 1))
+  else
+    ok "jq $(jq --version | sed 's/jq-//')"
+  fi
+
+  # Inside a project?
+  if is_agy_project; then
+    ok "current directory is an agy-kit project"
+
+    # Hook executability
+    local non_exec=0
+    for h in .claude/hooks/*.sh; do
+      [ -f "$h" ] || continue
+      if [ ! -x "$h" ]; then
+        warn "hook not executable: $h"
+        non_exec=$((non_exec + 1))
+      fi
+    done
+    if [ "$non_exec" -gt 0 ]; then
+      warn "  → fix: chmod +x .claude/hooks/*.sh"
+      issues=$((issues + non_exec))
+    else
+      ok "all hooks executable"
+    fi
+
+    # settings.json validity
+    if [ -f ".claude/settings.json" ]; then
+      if python3 -c "import json; json.load(open('.claude/settings.json'))" 2>/dev/null; then
+        ok ".claude/settings.json is valid JSON"
+      else
+        err ".claude/settings.json is INVALID JSON"
+        issues=$((issues + 1))
+      fi
+    fi
+
+    # CLAUDE.md customized?
+    if grep -q "Language(s):.*\[TBD" CLAUDE.md 2>/dev/null; then
+      warn "CLAUDE.md still has [TBD] placeholders in Tech Stack section"
+      warn "  → fill these in before running /plan or /implement"
+      issues=$((issues + 1))
+    fi
+
+    # gitignore
+    if [ -f ".gitignore" ]; then
+      if ! grep -q ".claude/worktrees/" .gitignore; then
+        warn ".claude/worktrees/ not in .gitignore"
+        issues=$((issues + 1))
+      fi
+    fi
+
+    # Global kit version
+    if kit_installed_globally && [ -f "$KIT_HOME/CLAUDE.md" ]; then
+      if ! diff -q CLAUDE.md "$KIT_HOME/CLAUDE.md" >/dev/null 2>&1; then
+        dim "CLAUDE.md differs from kit default (this is normal — you customized it)"
+      fi
+    fi
+
+  else
+    warn "not in an agy-kit project (run 'agy install' here if you want one)"
+  fi
+
+  # Global kit
+  if kit_installed_globally; then
+    ok "global kit at $KIT_HOME"
+  else
+    warn "no global kit (run 'agy bootstrap <zip>' once)"
+    issues=$((issues + 1))
+  fi
+
+  echo ""
+  if [ "$issues" -eq 0 ]; then
+    ok "no issues found"
+  else
+    warn "$issues issue(s) found"
+  fi
+  echo ""
+}
+
+cmd_specify() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  if [ $# -eq 0 ]; then
+    err "usage: agy specify <feature description>"
+    exit 1
+  fi
+
+  local desc="$*"
+  say "starting spec pipeline for: $desc"
+  exec claude "/specify $desc"
+}
+
+cmd_clarify() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  if [ $# -eq 0 ]; then
+    exec claude "/clarify"
+  else
+    exec claude "/clarify $1"
+  fi
+}
+
+cmd_plan() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  if [ $# -eq 0 ]; then
+    exec claude "/plan"
+  else
+    exec claude "/plan $1"
+  fi
+}
+
+cmd_tasks() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  if [ $# -eq 0 ]; then
+    exec claude "/tasks"
+  else
+    exec claude "/tasks $1"
+  fi
+}
+
+cmd_analyze() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  if [ $# -eq 0 ]; then
+    exec claude "/analyze"
+  else
+    exec claude "/analyze $1"
+  fi
+}
+
+cmd_implement() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  local args="--max-parallel $MAX_PARALLEL_DEFAULT"
+  if [ $# -gt 0 ]; then
+    args="$args $*"
+  fi
+
+  say "launching implement orchestrator (max-parallel=$MAX_PARALLEL_DEFAULT)"
+  say "watch progress: agy agents"
+  exec claude "/implement $args"
+}
+
+cmd_quick() {
+  require_agy_project
+  require_claude
+  export_subagent_env
+
+  if [ $# -eq 0 ]; then
+    err "usage: agy quick <one-line task description>"
+    exit 1
+  fi
+
+  local desc="$*"
+  say "quick path: single engineer, no spec"
+  exec claude "/implement --quick \"$desc\""
+}
+
+cmd_agents() {
+  require_claude
+  exec claude agents
+}
+
+cmd_clean() {
+  require_agy_project
+
+  local mode="${1:-interactive}"
+  case "$mode" in
+    --force|--approved)
+      ./.claude/hooks/cleanup-worktrees.sh "$mode"
+      ;;
+    interactive|"")
+      ./.claude/hooks/cleanup-worktrees.sh
+      ;;
+    *)
+      err "unknown clean mode: $mode"
+      err "  → use: agy clean | agy clean --force | agy clean --approved"
+      exit 1
+      ;;
+  esac
+}
+
+cmd_config() {
+  echo ""
+  echo "agy effective configuration:"
+  echo ""
+  echo "  AGY_KIT_HOME          $KIT_HOME"
+  echo "  AGY_SUBAGENT_MODEL    $SUBAGENT_MODEL_DEFAULT"
+  echo "  AGY_MAX_PARALLEL      $MAX_PARALLEL_DEFAULT"
+  echo ""
+  echo "  (override any of these by exporting in your shell profile)"
+  echo ""
+}
+
+cmd_migrate() {
+  require_global_kit
+
+  # The migrate logic lives in a sibling script (agy-migrate)
+  local migrate_bin="$KIT_HOME/bin/agy-migrate"
+
+  if [ ! -x "$migrate_bin" ]; then
+    err "agy-migrate not found at $migrate_bin"
+    err "  → reinstall the kit: agy bootstrap <kit.zip>"
+    exit 1
+  fi
+
+  "$migrate_bin" "$@"
+}
+
+# ─── Dispatch ─────────────────────────────────────────────────────
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+
+  case "$cmd" in
+    help|-h|--help)        cmd_help ;;
+    version|-v|--version)  cmd_version ;;
+    bootstrap)             cmd_bootstrap "$@" ;;
+    install)               cmd_install ;;
+    update)                cmd_update ;;
+    uninstall)             cmd_uninstall ;;
+    status)                cmd_status ;;
+    features)              cmd_features ;;
+    doctor)                cmd_doctor ;;
+    specify)               cmd_specify "$@" ;;
+    clarify)               cmd_clarify "$@" ;;
+    plan)                  cmd_plan "$@" ;;
+    tasks)                 cmd_tasks "$@" ;;
+    analyze)               cmd_analyze "$@" ;;
+    implement)             cmd_implement "$@" ;;
+    quick)                 cmd_quick "$@" ;;
+    agents)                cmd_agents ;;
+    clean)                 cmd_clean "$@" ;;
+    config)                cmd_config ;;
+    migrate)               cmd_migrate "$@" ;;
+    *)
+      err "unknown command: $cmd"
+      err "  → see: agy help"
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
